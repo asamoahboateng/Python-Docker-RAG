@@ -1,0 +1,126 @@
+services:
+
+  # ─── Download GGUF model on first run (exits when done) ────────────────────
+  llama-init:
+    image: alpine:3.19
+    container_name: rag_llama_init
+    volumes:
+      - models_data:/models
+    command:
+      - sh
+      - -c
+      - |
+        MODEL=/models/mistral-7b-instruct-v0.3-q4_k_m.gguf
+        if [ ! -f "$$MODEL" ]; then
+          echo ">>> Downloading Mistral-7B-Instruct-v0.3 Q4_K_M (~4.1 GB)..."
+          wget -q -O "$$MODEL" \
+            "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf" \
+            && echo ">>> Model downloaded." \
+            || { echo ">>> Download failed."; rm -f "$$MODEL"; exit 1; }
+        else
+          echo ">>> Model already present, skipping download."
+        fi
+    restart: "no"
+    networks:
+      - rag_net
+
+  # ─── llama-cpp-python OpenAI-compatible inference server ───────────────────
+  llama-cpp:
+    build:
+      context: ./llama-cpp
+      dockerfile: Dockerfile
+    container_name: rag_llama
+    depends_on:
+      llama-init:
+        condition: service_completed_successfully
+    volumes:
+      - models_data:/models
+      - config_data:/config
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "--max-time", "30", "http://localhost:8080/v1/models"]
+      interval: 20s
+      timeout: 35s
+      retries: 20
+      start_period: 120s
+    networks:
+      - rag_net
+
+  # ─── PostgreSQL + pgvector ──────────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: rag_postgres
+    environment:
+      POSTGRES_USER:     ${DB_USER:-raguser}
+      POSTGRES_PASSWORD: ${DB_PASS:-ragpass}
+      POSTGRES_DB:       ${DB_NAME:-ragdb}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-raguser} -d ${DB_NAME:-ragdb}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - rag_net
+
+  # ─── PageIndex service ──────────────────────────────────────────────────────
+  pageindex-svc:
+    build:
+      context: ./pageindex-svc
+      dockerfile: Dockerfile
+    container_name: rag_pageindex
+    depends_on:
+      postgres:
+        condition: service_healthy
+      llama-cpp:
+        condition: service_healthy
+    environment:
+      - OPENAI_API_KEY=none
+      - OPENAI_BASE_URL=http://llama-cpp:8080/v1
+      - CHATGPT_API_KEY=none
+      - OLLAMA_MODEL=${LLM_MODEL:-mistral}
+      - DATABASE_URL=postgresql://${DB_USER:-raguser}:${DB_PASS:-ragpass}@postgres:5432/${DB_NAME:-ragdb}
+    volumes:
+      - documents_data:/documents
+    ports:
+      - "8001:8001"
+    networks:
+      - rag_net
+
+  # ─── Main web application ───────────────────────────────────────────────────
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: rag_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pageindex-svc:
+        condition: service_started
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER:-raguser}:${DB_PASS:-ragpass}@postgres:5432/${DB_NAME:-ragdb}
+      - PAGEINDEX_URL=http://pageindex-svc:8001
+    volumes:
+      - documents_data:/documents
+      - config_data:/config
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8000:8000"
+    networks:
+      - rag_net
+
+volumes:
+  models_data:
+  postgres_data:
+  documents_data:
+  config_data:
+
+networks:
+  rag_net:
+    driver: bridge

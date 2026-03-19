@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+documents/*
+!documents/.gitkeep
+# ollama_data/models
+ollama_data/models/blobs
